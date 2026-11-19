@@ -1883,21 +1883,21 @@ struct set_valid_count_fn {
  */
 struct size_of_helper {
   template <typename T>
-  constexpr int __device__ operator()() const
+  constexpr int CUDF_HOST_DEVICE operator()() const
     requires(!is_fixed_width<T>() && !std::is_same_v<T, cudf::string_view>)
   {
     return 0;
   }
 
   template <typename T>
-  constexpr int __device__ operator()() const
+  constexpr int CUDF_HOST_DEVICE operator()() const
     requires(!is_fixed_width<T>() && std::is_same_v<T, cudf::string_view>)
   {
     return sizeof(cudf::device_storage_type_t<int8_t>);
   }
 
   template <typename T>
-  constexpr int __device__ operator()() const noexcept
+  constexpr int CUDF_HOST_DEVICE operator()() const noexcept
     requires(is_fixed_width<T>())
   {
     return sizeof(cudf::device_storage_type_t<T>);
