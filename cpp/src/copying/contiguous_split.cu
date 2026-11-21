@@ -44,6 +44,7 @@
 #include <cuda/cmath>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/bit>
 #include <cuda/std/functional>
 #include <cuda/std/limits>
 #include <cuda/std/type_traits>
@@ -416,7 +417,8 @@ constexpr std::size_t max_segment_padding = wire_alignment - 1;
 /// Bytes of one lane of a fixed-width strings row.
 constexpr std::int64_t lane_bytes = sizeof(std::uint64_t);
 
-/// Most lanes per row that a lanes segment encodes, so rows of 8 to 64 bytes are eligible.
+/// Most lanes per row that a lanes segment encodes. Lane counts are powers of two, so rows of 8, 16,
+/// 32, or 64 bytes are eligible.
 constexpr int max_lanes = 8;
 
 /// Bit width of a lane whose values are stored raw.
@@ -426,6 +428,8 @@ constexpr std::uint8_t raw_lane_bits = std::numeric_limits<std::uint64_t>::digit
 constexpr std::size_t lane_alignment = sizeof(std::uint64_t);
 
 static_assert(wire_alignment % lane_alignment == 0);
+// Every thread of a block then handles the same lane of every row it touches.
+static_assert(threads_per_block % max_lanes == 0 && cudf::detail::warp_size % max_lanes == 0);
 
 static_assert(packing_word_bits == sizeof(std::uint32_t) * bits_per_byte);
 static_assert(sizeof(detail::fused_for_segment) == segment_descriptor_bytes);
@@ -1059,8 +1063,8 @@ __device__ std::uint8_t whole_byte_bits(std::uint8_t bits)
  * @brief Returns the lanes per row of a tile of strings characters, or zero when the tile is not
  * encoded as lanes.
  *
- * The tile is encoded as lanes when every row it covers has one width that is a whole number of
- * 64-bit lanes, at most `max_lanes` of them. The width is taken from the partition's first row and
+ * The tile is encoded as lanes when every row it covers has one width of a power of two 64-bit
+ * lanes, at most `max_lanes` of them. The width is taken from the partition's first row and
  * then checked against every offset of the tile's rows: those offsets must start at the tile's
  * first byte and grow by exactly the width. The other rows of the column do not matter. Every
  * thread of the block must call this.
@@ -1093,7 +1097,8 @@ __device__ int lanes_of_tile(dst_buf_info const& tile,
     if (rows > 0 && tile_bytes > 0) {
       row_width           = row_start(1);
       auto const position = tile.src_element_index - offsets_buffer.value_shift;
-      if (row_width > 0 && row_width % lane_bytes == 0 && row_width <= max_lanes * lane_bytes &&
+      if (row_width >= lane_bytes && row_width <= max_lanes * lane_bytes &&
+          cuda::std::has_single_bit(static_cast<std::uint64_t>(row_width)) &&
           position % row_width == 0 && tile_bytes % row_width == 0) {
         first_row = position / row_width;
         tile_rows = tile_bytes / row_width;
@@ -1163,38 +1168,24 @@ __device__ bool encode_lanes_tile(std::uint8_t* wire_buffer,
   }
   __syncthreads();
 
-  long long thread_min[max_lanes];
-  long long thread_max[max_lanes];
-#pragma unroll
-  for (int lane = 0; lane < max_lanes; ++lane) {
-    thread_min[lane] = cuda::std::numeric_limits<long long>::max();
-    thread_max[lane] = cuda::std::numeric_limits<long long>::lowest();
+  // The block size is a multiple of the lane count, so word `i` of every row a thread reads is lane
+  // `threadIdx.x % lanes`, and the reads are contiguous across the warp.
+  auto minimum = cuda::std::numeric_limits<long long>::max();
+  auto maximum = cuda::std::numeric_limits<long long>::lowest();
+  for (std::size_t i = threadIdx.x; i < word_count; i += blockDim.x) {
+    auto const value = static_cast<long long>(words[i]);
+    minimum          = cuda::std::min(minimum, value);
+    maximum          = cuda::std::max(maximum, value);
   }
-  for (std::size_t row = threadIdx.x; row < rows; row += blockDim.x) {
-#pragma unroll
-    for (int lane = 0; lane < max_lanes; ++lane) {
-      if (lane < lanes) {
-        auto const value = static_cast<long long>(words[row * lanes + lane]);
-        thread_min[lane] = cuda::std::min(thread_min[lane], value);
-        thread_max[lane] = cuda::std::max(thread_max[lane], value);
-      }
-    }
+  // Threads a multiple of `lanes` apart hold the same lane. Reduce within the warp first, so the
+  // block takes one shared atomic per warp and lane.
+  for (int distance = cudf::detail::warp_size / 2; distance >= lanes; distance /= 2) {
+    minimum = cuda::std::min(minimum, __shfl_down_sync(0xffff'ffffu, minimum, distance));
+    maximum = cuda::std::max(maximum, __shfl_down_sync(0xffff'ffffu, maximum, distance));
   }
-  // Reduce within each warp first, so the block takes one shared atomic per warp and lane.
-#pragma unroll
-  for (int lane = 0; lane < max_lanes; ++lane) {
-    if (lane < lanes) {
-      auto minimum = thread_min[lane];
-      auto maximum = thread_max[lane];
-      for (int distance = cudf::detail::warp_size / 2; distance > 0; distance /= 2) {
-        minimum = cuda::std::min(minimum, __shfl_down_sync(0xffff'ffffu, minimum, distance));
-        maximum = cuda::std::max(maximum, __shfl_down_sync(0xffff'ffffu, maximum, distance));
-      }
-      if (threadIdx.x % cudf::detail::warp_size == 0) {
-        atomicMin(&lane_min[lane], minimum);
-        atomicMax(&lane_max[lane], maximum);
-      }
-    }
+  if (threadIdx.x % cudf::detail::warp_size < static_cast<unsigned int>(lanes)) {
+    atomicMin(&lane_min[threadIdx.x % lanes], minimum);
+    atomicMax(&lane_max[threadIdx.x % lanes], maximum);
   }
   __syncthreads();
 
@@ -1353,7 +1344,7 @@ __device__ bool is_valid_segment(detail::fused_for_segment const& segment,
   if (segment.layout == detail::fused_for_layout::lanes) {
     // The lane widths live in the wire header, which `decode_lanes_segment` checks.
     auto const lanes = static_cast<std::size_t>(segment.lane_count);
-    return lanes >= 1 && lanes <= static_cast<std::size_t>(max_lanes) &&
+    return cuda::std::has_single_bit(lanes) && lanes <= static_cast<std::size_t>(max_lanes) &&
            segment.logical_width == lane_bytes &&
            wire_width == 0 && segment.reference == 0 &&
            segment.logical_offset % sizeof(std::uint64_t) == 0 &&
@@ -1489,20 +1480,24 @@ __device__ void decode_lanes_segment(std::uint8_t const* wire,
   __syncthreads();
   if (!valid) { CUDF_UNREACHABLE("Invalid fused FOR lanes segment"); }
 
-  auto* const values = reinterpret_cast<std::uint64_t*>(logical + segment.logical_offset);
-  for (std::size_t row = threadIdx.x; row < rows; row += blockDim.x) {
-    for (int lane = 0; lane < lanes; ++lane) {
-      auto const* const stream = input + stream_offsets[lane];
-      auto const bits          = static_cast<std::size_t>(lane_bits[lane]);
-      std::uint64_t offset     = 0;
-      if (bits == raw_lane_bits) {
-        offset = reinterpret_cast<std::uint64_t const*>(stream)[row];
-      } else if (bits != constant_bit_width) {
-        offset =
-          read_bitpacked_offset(reinterpret_cast<std::uint32_t const*>(stream), row * bits, bits);
-      }
-      values[row * lanes + lane] = references[lane] + offset;
+  // As in the encoder, each thread handles one lane, and the writes are contiguous across the warp.
+  auto* const values       = reinterpret_cast<std::uint64_t*>(logical + segment.logical_offset);
+  auto const lane          = threadIdx.x % static_cast<unsigned int>(lanes);
+  auto const* const stream = input + stream_offsets[lane];
+  auto const bits          = static_cast<std::size_t>(lane_bits[lane]);
+  auto const reference     = references[lane];
+  // Lane counts are powers of two, so a shift finds the row.
+  auto const lane_shift = cuda::std::countr_zero(static_cast<unsigned int>(lanes));
+  for (std::size_t i = threadIdx.x; i < rows * lanes; i += blockDim.x) {
+    auto const row       = i >> lane_shift;
+    std::uint64_t offset = 0;
+    if (bits == raw_lane_bits) {
+      offset = reinterpret_cast<std::uint64_t const*>(stream)[row];
+    } else if (bits != constant_bit_width) {
+      offset =
+        read_bitpacked_offset(reinterpret_cast<std::uint32_t const*>(stream), row * bits, bits);
     }
+    values[i] = reference + offset;
   }
 }
 
@@ -1554,10 +1549,15 @@ __device__ void decode_segment(std::uint8_t const* wire,
   decode_encoded_segment(wire, logical, segment);
 }
 
+/// Resident decode blocks per SM to keep: raw segments copy bytes and need full occupancy to hide
+/// memory latency.
+constexpr int decode_blocks_per_sm = 8;
+
 /**
  * @brief Validates and reconstructs each fused-FOR segment independently.
  */
-CUDF_KERNEL void decode_segments(std::uint8_t const* wire,
+CUDF_KERNEL void __launch_bounds__(threads_per_block, decode_blocks_per_sm)
+  decode_segments(std::uint8_t const* wire,
                                  std::uint8_t* logical,
                                  detail::fused_for_segment const* segments,
                                  std::size_t wire_size,
