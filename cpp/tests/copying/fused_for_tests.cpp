@@ -995,9 +995,8 @@ TEST_F(FusedForSplitTest, FixedWidthStringRowsAreEncodedAsLanes)
   for (auto const layout :
        {cudf::detail::fused_for_layout::byte_aligned, cudf::detail::fused_for_layout::bitpacked}) {
     SCOPED_TRACE(layout_name(layout));
-    auto const options =
-      cudf::detail::fused_for_options{largest_supported_tile_bytes, layout};
-    auto packed = cudf::detail::pack_fused_for(input, stream, mr, options);
+    auto const options = cudf::detail::fused_for_options{largest_supported_tile_bytes, layout};
+    auto packed        = cudf::detail::pack_fused_for(input, stream, mr, options);
     EXPECT_GT(count_segments(packed, cudf::detail::fused_for_layout::lanes, 4, stream), 0);
     // Rows of one width give offsets that grow by that width.
     EXPECT_GT(count_segments(packed, cudf::detail::fused_for_layout::linear, 0, stream), 0);
@@ -1061,7 +1060,7 @@ TEST_F(FusedForSplitTest, LanesAreCheckedForEveryTile)
 {
   // Row 2'000 is 8 bytes longer than the others: the tile that holds it, and every later tile,
   // whose rows no longer start one width apart from the partition's first byte, stay raw.
-  constexpr cudf::size_type rows = 4'000;
+  constexpr cudf::size_type rows     = 4'000;
   constexpr cudf::size_type long_row = 2'000;
   std::vector<std::int32_t> offsets(rows + 1);
   for (cudf::size_type i = 0; i < rows; ++i) {
@@ -1082,7 +1081,10 @@ TEST_F(FusedForSplitTest, LanesAreCheckedForEveryTile)
   cudf::table_view const input{{column->view()}};
 
   auto packed = cudf::detail::pack_fused_for(
-    input, stream, mr, cudf::detail::fused_for_options{1024, cudf::detail::fused_for_layout::bitpacked});
+    input,
+    stream,
+    mr,
+    cudf::detail::fused_for_options{1024, cudf::detail::fused_for_layout::bitpacked});
   auto const descriptors = copy_descriptors_to_host(packed, stream);
   auto const lanes_segments =
     count_segments(packed, cudf::detail::fused_for_layout::lanes, 4, stream);
@@ -1194,8 +1196,8 @@ TEST_F(FusedForSplitTest, LanesAndLinearWireBytesOutsideValuesAreZero)
           mark(0, lanes * sizeof(std::uint64_t) + lanes);
           auto stream_offset = header;
           for (std::size_t lane = 0; lane < lanes; ++lane) {
-            auto const bits =
-              static_cast<std::size_t>(wire[segment.wire_offset + lanes * sizeof(std::uint64_t) + lane]);
+            auto const bits = static_cast<std::size_t>(
+              wire[segment.wire_offset + lanes * sizeof(std::uint64_t) + lane]);
             auto const value_bytes = cudf::detail::div_rounding_up_safe(
               static_cast<std::size_t>(segment.element_count) * bits, std::size_t{CHAR_BIT});
             mark(stream_offset, value_bytes);

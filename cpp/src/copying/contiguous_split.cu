@@ -417,8 +417,8 @@ constexpr std::size_t max_segment_padding = wire_alignment - 1;
 /// Bytes of one lane of a fixed-width strings row.
 constexpr std::int64_t lane_bytes = sizeof(std::uint64_t);
 
-/// Most lanes per row that a lanes segment encodes. Lane counts are powers of two, so rows of 8, 16,
-/// 32, or 64 bytes are eligible.
+/// Most lanes per row that a lanes segment encodes. Lane counts are powers of two, so rows of 8,
+/// 16, 32, or 64 bytes are eligible.
 constexpr int max_lanes = 8;
 
 /// Bit width of a lane whose values are stored raw.
@@ -838,8 +838,8 @@ __device__ bool encode_linear_tile(std::uint8_t* wire_buffer,
   __syncthreads();
   if (!is_linear) { return false; }
 
-  auto const wire_offset = place_segment(
-    placement, destination.dst_buf_index, segment_index == 0, sizeof(std::uint64_t));
+  auto const wire_offset =
+    place_segment(placement, destination.dst_buf_index, segment_index == 0, sizeof(std::uint64_t));
   if (threadIdx.x == 0) {
     segments[segment_index] =
       detail::fused_for_segment{wire_offset,
@@ -916,7 +916,7 @@ __device__ void encode_tile(std::uint8_t* wire_buffer,
   zero_segment_padding(output, written_bytes);
   if constexpr (bitpacked) {
     if (encoding.is_bitpacked()) {
-      using unsigned_type = cuda::std::make_unsigned_t<T>;
+      using unsigned_type  = cuda::std::make_unsigned_t<T>;
       auto const reference = static_cast<unsigned_type>(base);
       write_bitpacked_offsets(output, count, encoding.width, [values, reference](std::size_t i) {
         return static_cast<unsigned_type>(static_cast<unsigned_type>(values[i]) - reference);
@@ -1043,8 +1043,8 @@ CUDF_HOST_DEVICE constexpr std::size_t lane_header_bytes(std::size_t lanes)
  */
 CUDF_HOST_DEVICE constexpr std::size_t lane_stream_bytes(std::size_t rows, std::uint8_t bits)
 {
-  return cudf::detail::round_up_safe(
-    cudf::detail::div_rounding_up_safe(rows * bits, bits_per_byte), lane_alignment);
+  return cudf::detail::round_up_safe(cudf::detail::div_rounding_up_safe(rows * bits, bits_per_byte),
+                                     lane_alignment);
 }
 
 /**
@@ -1091,8 +1091,8 @@ __device__ int lanes_of_tile(dst_buf_info const& tile,
   };
 
   if (threadIdx.x == 0) {
-    lanes           = 0;
-    auto const rows = static_cast<std::int64_t>(offsets_buffer.num_rows);
+    lanes                 = 0;
+    auto const rows       = static_cast<std::int64_t>(offsets_buffer.num_rows);
     auto const tile_bytes = static_cast<std::int64_t>(tile.num_elements);
     if (rows > 0 && tile_bytes > 0) {
       row_width           = row_start(1);
@@ -1345,8 +1345,7 @@ __device__ bool is_valid_segment(detail::fused_for_segment const& segment,
     // The lane widths live in the wire header, which `decode_lanes_segment` checks.
     auto const lanes = static_cast<std::size_t>(segment.lane_count);
     return cuda::std::has_single_bit(lanes) && lanes <= static_cast<std::size_t>(max_lanes) &&
-           segment.logical_width == lane_bytes &&
-           wire_width == 0 && segment.reference == 0 &&
+           segment.logical_width == lane_bytes && wire_width == 0 && segment.reference == 0 &&
            segment.logical_offset % sizeof(std::uint64_t) == 0 &&
            segment.wire_offset % sizeof(std::uint64_t) == 0 &&
            in_bounds(count * lanes * sizeof(std::uint64_t), lane_header_bytes(lanes));
@@ -1532,9 +1531,12 @@ __device__ void decode_segment(std::uint8_t const* wire,
   }
   if (segment.layout == detail::fused_for_layout::linear) {
     switch (segment.logical_width) {
-      case sizeof(std::uint16_t): return decode_linear_segment<std::uint16_t>(wire, logical, segment);
-      case sizeof(std::uint32_t): return decode_linear_segment<std::uint32_t>(wire, logical, segment);
-      case sizeof(std::uint64_t): return decode_linear_segment<std::uint64_t>(wire, logical, segment);
+      case sizeof(std::uint16_t):
+        return decode_linear_segment<std::uint16_t>(wire, logical, segment);
+      case sizeof(std::uint32_t):
+        return decode_linear_segment<std::uint32_t>(wire, logical, segment);
+      case sizeof(std::uint64_t):
+        return decode_linear_segment<std::uint64_t>(wire, logical, segment);
     }
     CUDF_UNREACHABLE("Invalid logical width for linear fused FOR segment");
   }
@@ -1558,10 +1560,10 @@ constexpr int decode_blocks_per_sm = 8;
  */
 CUDF_KERNEL void __launch_bounds__(threads_per_block, decode_blocks_per_sm)
   decode_segments(std::uint8_t const* wire,
-                                 std::uint8_t* logical,
-                                 detail::fused_for_segment const* segments,
-                                 std::size_t wire_size,
-                                 std::size_t logical_size)
+                  std::uint8_t* logical,
+                  detail::fused_for_segment const* segments,
+                  std::size_t wire_size,
+                  std::size_t logical_size)
 {
   auto const& segment = segments[blockIdx.x];
   if (!is_valid_segment(segment, wire_size, logical_size)) {
@@ -3787,8 +3789,8 @@ std::vector<source_info> make_source_infos(table_view const& input, size_type ex
     } else if (column.type().id() == type_id::STRING) {
       // The offsets child directly follows the characters, as `setup_source_buf_info` lists them.
       auto const offsets_source = data_source + 1;
-      host_infos[data_source]   = source_info{storage_type::string_chars,
-                                            static_cast<size_type>(offsets_source)};
+      host_infos[data_source] =
+        source_info{storage_type::string_chars, static_cast<size_type>(offsets_source)};
       host_infos[offsets_source].storage =
         storage_for(strings_column_view{column}.offsets().type().id());
     }
