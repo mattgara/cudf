@@ -42,6 +42,7 @@
 #include <cuda/bit>
 #include <cuda/buffer>
 #include <cuda/cmath>
+#include <cuda/devices>
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/bit>
@@ -1551,14 +1552,26 @@ __device__ void decode_segment(std::uint8_t const* wire,
   decode_encoded_segment(wire, logical, segment);
 }
 
-/// Resident decode blocks per SM to keep: raw segments copy bytes and need full occupancy to hide
-/// memory latency.
-constexpr int decode_blocks_per_sm = 8;
+/**
+ * @brief Decode blocks that one SM of the architecture being compiled holds at once.
+ *
+ * Raw segments copy bytes and need full occupancy to hide memory latency, so the decode kernel's
+ * launch bounds ask for every thread an SM holds. That limit differs by architecture (Turing holds
+ * 1024 threads, and several later architectures 1536), and asking for more fails to compile.
+ */
+constexpr int decode_blocks_per_sm()
+{
+#if defined(__CUDA_ARCH__)
+  return cuda::device::current_arch_traits().max_threads_per_multiprocessor / threads_per_block;
+#else
+  return 1;  // Launch bounds apply only to device code.
+#endif
+}
 
 /**
  * @brief Validates and reconstructs each fused-FOR segment independently.
  */
-CUDF_KERNEL void __launch_bounds__(threads_per_block, decode_blocks_per_sm)
+CUDF_KERNEL void __launch_bounds__(threads_per_block, decode_blocks_per_sm())
   decode_segments(std::uint8_t const* wire,
                   std::uint8_t* logical,
                   detail::fused_for_segment const* segments,
