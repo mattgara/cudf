@@ -7,12 +7,14 @@
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/table_utilities.hpp>
 
+#include <cudf/column/column_factories.hpp>
 #include <cudf/contiguous_split.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/fused_for.hpp>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/dictionary/encode.hpp>
 #include <cudf/filling.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -747,6 +749,43 @@ std::unique_ptr<cudf::column> strings_column(cudf::size_type rows, cudf::size_ty
   return cudf::test::strings_column_wrapper(values.begin(), values.end(), valid.begin()).release();
 }
 
+/**
+ * @brief Returns a strings column whose row `r` holds the bytes of lanes `[r * lanes, (r + 1) *
+ * lanes)` of `lane_values`, as a fixed-width aggregation state travels.
+ */
+std::unique_ptr<cudf::column> lanes_strings_column(std::vector<std::int64_t> const& lane_values,
+                                                   int lanes)
+{
+  auto const rows = static_cast<cudf::size_type>(lane_values.size() / lanes);
+  std::vector<std::int32_t> offsets(rows + 1);
+  for (cudf::size_type i = 0; i <= rows; ++i) {
+    offsets[i] = i * lanes * static_cast<std::int32_t>(sizeof(std::int64_t));
+  }
+  auto const stream = cudf::get_default_stream();
+  return cudf::make_strings_column(
+    rows,
+    cudf::test::fixed_width_column_wrapper<std::int32_t>(offsets.begin(), offsets.end()).release(),
+    rmm::device_buffer(lane_values.data(), lane_values.size() * sizeof(std::int64_t), stream),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+}
+
+/**
+ * @brief Returns `rows` rows of an average's aggregation state, `{count, overflow, lower 64 bits
+ * of the sum, upper 64 bits of the sum}`, with every seventh sum negative.
+ */
+std::vector<std::int64_t> average_states(std::size_t rows)
+{
+  std::vector<std::int64_t> lanes;
+  lanes.reserve(rows * 4);
+  for (std::size_t r = 0; r < rows; ++r) {
+    auto const count = static_cast<std::int64_t>(1 + r % 30);
+    auto const sum   = static_cast<std::int64_t>(100 * (r % 5'000)) * (r % 7 == 0 ? -1 : 1);
+    lanes.insert(lanes.end(), {count, 0, sum, sum < 0 ? -1 : 0});
+  }
+  return lanes;
+}
+
 payload_case make_case(std::string name, std::vector<std::unique_ptr<cudf::column>>&& columns)
 {
   auto owner      = std::make_shared<cudf::table>(std::move(columns));
@@ -804,6 +843,15 @@ std::vector<payload_case> payload_cases()
     columns.push_back(sequence_column<std::int64_t>(rows, 123'456'789LL, 2'048, 10));
     cases.push_back(make_case("strings", std::move(columns)));
     cases.push_back(sliced_case("sliced_strings", cases.back()));
+  }
+  {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(lanes_strings_column(average_states(rows), 4));
+    // The same states as rows of two lanes.
+    columns.push_back(lanes_strings_column(average_states(rows / 2), 2));
+    columns.push_back(sequence_column<std::int64_t>(rows, 77, 1'000));
+    cases.push_back(make_case("fixed_width_strings", std::move(columns)));
+    cases.push_back(sliced_case("sliced_fixed_width_strings", cases.back()));
   }
   {
     cudf::test::lists_column_wrapper<std::int32_t> lists{{1, 2, 3}, {}, {4}, {5, 6}, {70'000}};
@@ -914,4 +962,257 @@ TEST_F(FusedForSplitTest, PackOfFixedWidthColumnsTakesOneTemporaryAllocation)
   auto expected = cudf::pack(input, stream, mr);
   auto decoded  = cudf::detail::decode_fused_for(std::move(packed), stream, mr);
   expect_packed_equivalent(expected, decoded, stream);
+}
+
+namespace {
+
+/**
+ * @brief Counts the segments of `payload` with `layout`, and, for lanes, `lanes` lanes per row.
+ */
+std::size_t count_segments(cudf::detail::fused_for_packed_columns const& payload,
+                           cudf::detail::fused_for_layout layout,
+                           int lanes,
+                           cuda::stream_ref stream)
+{
+  auto const descriptors = copy_descriptors_to_host(payload, stream);
+  return std::count_if(descriptors.begin(), descriptors.end(), [=](auto const& segment) {
+    return segment.layout == layout &&
+           (layout != cudf::detail::fused_for_layout::lanes || segment.lane_count == lanes);
+  });
+}
+
+}  // namespace
+
+TEST_F(FusedForSplitTest, FixedWidthStringRowsAreEncodedAsLanes)
+{
+  constexpr std::size_t rows = 20'000;
+  auto const column          = lanes_strings_column(average_states(rows), 4);
+  cudf::table_view const input{{column->view()}};
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+
+  std::size_t byte_aligned_wire = 0;
+  for (auto const layout :
+       {cudf::detail::fused_for_layout::byte_aligned, cudf::detail::fused_for_layout::bitpacked}) {
+    SCOPED_TRACE(layout_name(layout));
+    auto const options =
+      cudf::detail::fused_for_options{largest_supported_tile_bytes, layout};
+    auto packed = cudf::detail::pack_fused_for(input, stream, mr, options);
+    EXPECT_GT(count_segments(packed, cudf::detail::fused_for_layout::lanes, 4, stream), 0);
+    // Rows of one width give offsets that grow by that width.
+    EXPECT_GT(count_segments(packed, cudf::detail::fused_for_layout::linear, 0, stream), 0);
+    // Count, overflow, and sign lanes need at most 5, 0, and 1 bits, the sum at most 20.
+    EXPECT_LT(packed.wire_data->size() * 4, packed.logical_data_size);
+    if (layout == cudf::detail::fused_for_layout::byte_aligned) {
+      byte_aligned_wire = packed.wire_data->size();
+    } else {
+      EXPECT_LT(packed.wire_data->size(), byte_aligned_wire);
+    }
+
+    auto expected = cudf::pack(input, stream, mr);
+    auto decoded  = cudf::detail::decode_fused_for(std::move(packed), stream, mr);
+    expect_packed_equivalent(expected, decoded, stream);
+  }
+  expect_fused_for_round_trip(input, {rows / 3, rows / 2 + 7, rows / 2 + 7});
+}
+
+TEST_F(FusedForSplitTest, LaneCountsAndRawLanesRoundTrip)
+{
+  constexpr std::size_t rows = 3'000;
+  auto const stream          = cudf::get_default_stream();
+  auto const mr              = cudf::get_current_device_resource_ref();
+  // Rows of 8 to 64 bytes become lanes. 24-byte rows do not divide a tile, and 72-byte rows are
+  // wider than eight lanes, so both stay raw. Lane 0 spans every 64-bit value, so it is stored raw.
+  for (int const lanes : {1, 2, 3, 4, 8, 9}) {
+    SCOPED_TRACE(lanes);
+    std::vector<std::int64_t> values(rows * lanes);
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      auto const lane = static_cast<int>(i % lanes);
+      if (lane == 0) {
+        values[i] = (i / lanes) % 2 == 0 ? std::numeric_limits<std::int64_t>::lowest()
+                                         : std::numeric_limits<std::int64_t>::max();
+      } else {
+        values[i] = static_cast<std::int64_t>((i * 2'654'435'761ULL) % (1ULL << (lane * 6)));
+      }
+    }
+    auto const column = lanes_strings_column(values, lanes);
+    cudf::table_view const input{{column->view()}};
+    for (auto const layout : {cudf::detail::fused_for_layout::byte_aligned,
+                              cudf::detail::fused_for_layout::bitpacked}) {
+      SCOPED_TRACE(layout_name(layout));
+      auto packed = cudf::detail::pack_fused_for(
+        input, stream, mr, cudf::detail::fused_for_options{1024, layout});
+      auto const lanes_segments =
+        count_segments(packed, cudf::detail::fused_for_layout::lanes, lanes, stream);
+      if (lanes == 3 || lanes == 9 || lanes == 1) {
+        // A single raw lane cannot be narrowed, so its rows stay raw too.
+        EXPECT_EQ(lanes_segments, 0);
+      } else {
+        EXPECT_GT(lanes_segments, 0);
+      }
+      auto expected = cudf::pack(input, stream, mr);
+      auto decoded  = cudf::detail::decode_fused_for(std::move(packed), stream, mr);
+      expect_packed_equivalent(expected, decoded, stream);
+    }
+  }
+}
+
+TEST_F(FusedForSplitTest, LanesAreCheckedForEveryTile)
+{
+  // Row 2'000 is 8 bytes longer than the others: the tile that holds it, and every later tile,
+  // whose rows no longer start one width apart from the partition's first byte, stay raw.
+  constexpr cudf::size_type rows = 4'000;
+  constexpr cudf::size_type long_row = 2'000;
+  std::vector<std::int32_t> offsets(rows + 1);
+  for (cudf::size_type i = 0; i < rows; ++i) {
+    offsets[i + 1] = offsets[i] + (i == long_row ? 40 : 32);
+  }
+  std::vector<std::int8_t> chars(offsets.back());
+  for (std::size_t i = 0; i < chars.size(); ++i) {
+    chars[i] = static_cast<std::int8_t>((i % 32) < 4 ? i / 32 : 0);
+  }
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  auto const column = cudf::make_strings_column(
+    rows,
+    cudf::test::fixed_width_column_wrapper<std::int32_t>(offsets.begin(), offsets.end()).release(),
+    rmm::device_buffer(chars.data(), chars.size(), stream),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  cudf::table_view const input{{column->view()}};
+
+  auto packed = cudf::detail::pack_fused_for(
+    input, stream, mr, cudf::detail::fused_for_options{1024, cudf::detail::fused_for_layout::bitpacked});
+  auto const descriptors = copy_descriptors_to_host(packed, stream);
+  auto const lanes_segments =
+    count_segments(packed, cudf::detail::fused_for_layout::lanes, 4, stream);
+  EXPECT_GT(lanes_segments, 0);
+  // 1024-byte tiles hold 32 rows, so the rows before the long one fill 62 lanes tiles.
+  EXPECT_EQ(lanes_segments, long_row / 32);
+
+  auto expected = cudf::pack(input, stream, mr);
+  auto decoded  = cudf::detail::decode_fused_for(std::move(packed), stream, mr);
+  expect_packed_equivalent(expected, decoded, stream);
+  expect_fused_for_round_trip(input, {long_row - 5, long_row + 3});
+}
+
+TEST_F(FusedForSplitTest, LanesReadCharactersAtAnyAlignment)
+{
+  constexpr cudf::size_type rows = 2'000;
+  auto const lane_values         = average_states(rows);
+  auto const stream              = cudf::get_default_stream();
+  auto const mr                  = cudf::get_current_device_resource_ref();
+  std::vector<std::int32_t> offsets(rows + 1);
+  for (cudf::size_type i = 0; i <= rows; ++i) {
+    offsets[i] = i * 32;
+  }
+  auto const offsets_column =
+    cudf::test::fixed_width_column_wrapper<std::int32_t>(offsets.begin(), offsets.end()).release();
+  for (std::size_t const misalignment : {1, 3, 4}) {
+    SCOPED_TRACE(misalignment);
+    // The characters begin `misalignment` bytes into an allocation, as a view may point them.
+    rmm::device_buffer chars(lane_values.size() * sizeof(std::int64_t) + misalignment, stream);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(static_cast<std::uint8_t*>(chars.data()) + misalignment,
+                                  lane_values.data(),
+                                  lane_values.size() * sizeof(std::int64_t),
+                                  cudaMemcpyDefault,
+                                  stream.get()));
+    cudf::column_view const strings{cudf::data_type{cudf::type_id::STRING},
+                                    rows,
+                                    static_cast<std::uint8_t const*>(chars.data()) + misalignment,
+                                    nullptr,
+                                    0,
+                                    0,
+                                    {offsets_column->view()}};
+    cudf::table_view const input{{strings}};
+    auto packed = cudf::detail::pack_fused_for(input, stream, mr);
+    EXPECT_GT(count_segments(packed, cudf::detail::fused_for_layout::lanes, 4, stream), 0);
+    auto expected = cudf::pack(input, stream, mr);
+    auto decoded  = cudf::detail::decode_fused_for(std::move(packed), stream, mr);
+    expect_packed_equivalent(expected, decoded, stream);
+  }
+}
+
+TEST_F(FusedForSplitTest, LanesAndLinearWireBytesOutsideValuesAreZero)
+{
+  constexpr int poison = 0xAB;
+  auto upstream        = cudf::get_current_device_resource_ref();
+  rmm::mr::callback_memory_resource poisoned_mr{
+    [upstream](
+      cuda::stream_ref stream, std::size_t bytes, std::size_t alignment, void*) mutable -> void* {
+      auto* ptr = upstream.allocate(stream, bytes, alignment);
+      CUDF_CUDA_TRY(cudaMemsetAsync(ptr, poison, bytes, stream.get()));
+      return ptr;
+    },
+    [upstream](
+      cuda::stream_ref stream, void* ptr, std::size_t bytes, std::size_t alignment, void*) mutable {
+      upstream.deallocate(stream, ptr, bytes, alignment);
+    }};
+
+  // 1'001 rows: odd stream lengths, and lanes of 0, 1, 5, and about 20 bits plus one raw lane.
+  constexpr std::size_t rows = 1'001;
+  auto lane_values           = average_states(rows);
+  std::vector<std::int64_t> with_raw_lane;
+  for (std::size_t r = 0; r < rows; ++r) {
+    with_raw_lane.push_back(r % 2 == 0 ? std::numeric_limits<std::int64_t>::lowest()
+                                       : std::numeric_limits<std::int64_t>::max());
+    with_raw_lane.push_back(static_cast<std::int64_t>(r % 3));
+  }
+  auto const state_column = lanes_strings_column(lane_values, 4);
+  auto const raw_column   = lanes_strings_column(with_raw_lane, 2);
+  cudf::table_view const input{{state_column->view(), raw_column->view()}};
+  auto const stream = cudf::get_default_stream();
+
+  for (auto const layout :
+       {cudf::detail::fused_for_layout::byte_aligned, cudf::detail::fused_for_layout::bitpacked}) {
+    SCOPED_TRACE(layout_name(layout));
+    auto const options = cudf::detail::fused_for_options{1024, layout};
+    std::vector<cudf::detail::fused_for_packed_columns> payloads;
+    payloads.push_back(cudf::detail::pack_fused_for(input, stream, poisoned_mr, options));
+    std::vector<cudf::size_type> const splits{static_cast<cudf::size_type>(rows / 3)};
+    for (auto& partition :
+         cudf::detail::contiguous_split_fused_for(input, splits, stream, poisoned_mr, options)) {
+      payloads.push_back(std::move(partition));
+    }
+
+    for (auto const& payload : payloads) {
+      auto const wire = bytes_of(payload, stream).wire;
+      std::vector<bool> holds_data(wire.size(), false);
+      std::fill_n(
+        holds_data.begin(), payload.segment_count * sizeof(cudf::detail::fused_for_segment), true);
+      std::size_t lanes_segments = 0;
+      for (auto const& segment : copy_descriptors_to_host(payload, stream)) {
+        auto mark = [&](std::size_t offset, std::size_t bytes) {
+          ASSERT_LE(segment.wire_offset + offset + bytes, wire.size());
+          std::fill_n(holds_data.begin() + segment.wire_offset + offset, bytes, true);
+        };
+        if (segment.layout == cudf::detail::fused_for_layout::lanes) {
+          ++lanes_segments;
+          auto const lanes  = static_cast<std::size_t>(segment.lane_count);
+          auto const header = lanes * sizeof(std::uint64_t) +
+                              cudf::detail::round_up_safe(lanes, sizeof(std::uint64_t));
+          mark(0, lanes * sizeof(std::uint64_t) + lanes);
+          auto stream_offset = header;
+          for (std::size_t lane = 0; lane < lanes; ++lane) {
+            auto const bits =
+              static_cast<std::size_t>(wire[segment.wire_offset + lanes * sizeof(std::uint64_t) + lane]);
+            auto const value_bytes = cudf::detail::div_rounding_up_safe(
+              static_cast<std::size_t>(segment.element_count) * bits, std::size_t{CHAR_BIT});
+            mark(stream_offset, value_bytes);
+            stream_offset += cudf::detail::round_up_safe(value_bytes, sizeof(std::uint64_t));
+          }
+        } else if (segment.layout == cudf::detail::fused_for_layout::linear) {
+          mark(0, sizeof(std::uint64_t));
+        } else {
+          auto const value_bits = static_cast<std::size_t>(segment.element_count) *
+                                  segment.wire_width * (segment.is_bitpacked() ? 1 : CHAR_BIT);
+          mark(0, cudf::detail::div_rounding_up_safe(value_bits, std::size_t{CHAR_BIT}));
+        }
+      }
+      EXPECT_GT(lanes_segments, 0);
+      for (std::size_t i = 0; i < wire.size(); ++i) {
+        if (!holds_data[i]) { ASSERT_EQ(wire[i], 0) << "wire byte " << i; }
+      }
+    }
+  }
 }
